@@ -1,5 +1,5 @@
+local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
-local Device = require("device")
 local DocSettings = require("docsettings")
 local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
@@ -7,15 +7,16 @@ local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
 local Menu = require("ui/widget/menu")
 local UIManager = require("ui/uimanager")
+local Utf8Proc = require("ffi/utf8proc")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local rapidjson = require("rapidjson")
 local util = require("util")
-local http = require("socket.http")
-local ltn12 = require("ltn12")
+local socket = require("socket")
 
 local Catalog = require("peer_sync_catalog")
+local Client = require("peer_sync_client")
 local Server = require("peer_sync_server")
 
 local PeerSync = WidgetContainer:extend{
@@ -23,6 +24,14 @@ local PeerSync = WidgetContainer:extend{
     is_doc_only = false,
     port = 52177,
 }
+
+local CATALOG_TIMEOUT = 15
+local BOOK_STATE_TIMEOUT = 10
+local AUTO_SYNC_TIMEOUT = 2
+local MANUAL_SYNC_TIMEOUT = 10
+local AUTO_SYNC_INTERVAL = 8
+local DOWNLOAD_NAME_LIMIT = 120
+local active_instance
 
 local DEFAULTS = {
     device_name = "KOReader",
@@ -109,19 +118,26 @@ end
 
 local function mergeStates(local_state, remote_state)
     local merged = copyTable(local_state or {})
-    remote_state = remote_state or {}
-
     local local_time = tonumber(merged.updated_at) or 0
     local remote_time = tonumber(remote_state.updated_at) or 0
-    local remote_has_only_position = remote_state.position ~= nil and merged.position == nil
-    if remote_time > local_time or (remote_time == local_time and remote_has_only_position) then
+    local local_percent = tonumber(merged.percent) or 0
+    local remote_percent = tonumber(remote_state.percent) or 0
+    local take_remote = remote_state.position and (
+        not merged.position or remote_time > local_time
+        or (remote_time == local_time and (
+            remote_percent > local_percent
+            or (remote_percent == local_percent and stableValue(remote_state.position) > stableValue(merged.position))
+        ))
+    )
+    if take_remote then
         merged.position = copyTable(remote_state.position)
-        merged.percent = tonumber(remote_state.percent) or merged.percent
+        merged.percent = remote_percent
+        merged.updated_at = remote_time
     end
-    merged.updated_at = math.max(local_time, remote_time)
+    merged.updated_at = tonumber(merged.updated_at) or 0
     merged.annotations = mergeAnnotations(merged.annotations, remote_state.annotations)
-    merged.id = remote_state.id or merged.id
-    merged.name = remote_state.name or merged.name
+    merged.id = remote_state.id
+    merged.name = merged.name or remote_state.name
     return merged
 end
 
@@ -140,11 +156,31 @@ end
 local function safeFilename(name, fallback)
     name = tostring(name or fallback or "book")
     name = name:gsub("[/\\:%*%?\"<>|%c]", "_")
-    name = name:gsub("%.%.", "_"):gsub("[%. ]+$", "")
+    name = name:gsub("%.%.", "_"):gsub("^[%. ]+", ""):gsub("[%. ]+$", "")
     if name == "" then
         name = fallback or "book"
     end
     return name
+end
+
+local function downloadPath(directory, book)
+    local name = safeFilename(book.name, book.id)
+    local ext = name:match("(%.[Ff][Bb]2%.[Zz][Ii][Pp])$") or name:match("(%.[^%.]+)$") or ""
+    local base = name:sub(1, #name - #ext)
+    if #name > DOWNLOAD_NAME_LIMIT then
+        local title = type(book.title) == "string" and book.title ~= book.name and book.title
+        base = safeFilename(title or base:match("^(.-) %-%- ") or base, book.id)
+    end
+    base = Utf8Proc.normalize_NFC(util.fixUtf8(base, ""))
+
+    local index, target = 0, nil
+    repeat
+        local suffix = index == 0 and "" or " (" .. index .. ")"
+        local shortened = util.fixUtf8(base:sub(1, DOWNLOAD_NAME_LIMIT - #ext - #suffix), "")
+        target = directory .. "/" .. safeFilename(shortened, book.id) .. suffix .. ext
+        index = index + 1
+    until not lfs.symlinkattributes(target)
+    return target
 end
 
 local function ensureDirectory(path)
@@ -153,12 +189,13 @@ local function ensureDirectory(path)
     end
 end
 
-local function fileExists(path)
-    local attributes = lfs.attributes(path)
-    return attributes and attributes.mode == "file"
-end
-
 function PeerSync:init()
+    -- KOReader builds a new plugin instance when switching between the file
+    -- manager and reader. Retire the old listener before binding the same port.
+    if active_instance then
+        active_instance:shutdown()
+    end
+    active_instance = self
     self.settings_file = DataStorage:getSettingsDir() .. "/peer_sync.lua"
     self.settings_obj = LuaSettings:open(self.settings_file)
     self.settings = self.settings_obj:readSetting("preferences", copyTable(DEFAULTS))
@@ -170,10 +207,13 @@ function PeerSync:init()
 
     local configured_id = G_reader_settings:readSetting("device_id")
     self.device_id = tostring(configured_id or ("koreader-" .. tostring(os.time())))
+    self.book_hashes, self.book_index, self.jobs = {}, {}, {}
     self.server = Server.new(self)
     self.auto_sync_task = function()
         self:syncCurrentBook(false)
+        self:scheduleAutoSync(AUTO_SYNC_INTERVAL)
     end
+    self.progress_task = function() self:trackProgressChange() end
     ensureDirectory(self.settings.download_dir)
 
     if self.ui and self.ui.menu then
@@ -188,7 +228,7 @@ function PeerSync:saveSettings()
 end
 
 function PeerSync:startServer()
-    if not self.server then
+    if self.closed then
         return
     end
     local ok, err = self.server:start()
@@ -216,295 +256,259 @@ function PeerSync:getCatalog()
 end
 
 function PeerSync:findLocalBook(id)
-    return Catalog.find(self, id)
+    if type(id) == "string" and id:match("^[%x]+$") then
+        return Catalog.find(self, id:lower())
+    end
 end
 
-function PeerSync:getLocalState(id)
-    local entry = self:findLocalBook(id)
+function PeerSync:getLocalState(id, entry)
+    entry = entry or self:findLocalBook(id)
     if entry then
-        return Catalog.getState(self, entry.path, id)
+        local state = Catalog.getState(self, entry.path, id)
+        local pending = self.settings.pending_states[id]
+        return pending and mergeStates(state, pending) or state
     end
     return self.settings.pending_states[id]
 end
 
-function PeerSync:currentBookId()
-    if not (self.ui and self.ui.document and self.ui.document.file) then
-        return nil
+function PeerSync:currentBook()
+    if self.reader_ready and self.ui.document then
+        return Catalog.identify(self, self.ui.document.file)
     end
-    local path = self.ui.document.file
-    if self.current_book_file == path and self.current_book_id then
-        return self.current_book_id
-    end
-    local ok, digest = pcall(util.partialMD5, path)
-    if not ok or not digest then
-        return nil
-    end
-    self.current_book_file = path
-    self.current_book_id = digest:lower()
-    return self.current_book_id
 end
 
-function PeerSync:captureCurrentState()
-    if not (self.ui and self.ui.document and self.ui.document.file) then
-        return nil
+local function validPosition(position)
+    if type(position) ~= "table" then return false end
+    if position.kind == "page" then
+        local page = tonumber(position.value)
+        return page and page > 0 and page == math.floor(page)
     end
-
-    local id = self:currentBookId()
-    if not id then
-        return nil
-    end
-
-    local path = self.ui.document.file
-    local state = Catalog.getState(self, path, id)
-    state.updated_at = os.time()
-    local doc_settings = self.ui.doc_settings
-
-    if state.position then
-        if state.position.kind == "page" then
-            doc_settings:saveSetting("last_page", state.position.value)
-        elseif state.position.kind == "xpointer" then
-            doc_settings:saveSetting("last_xpointer", state.position.value)
-        end
-    end
-    doc_settings:saveSetting("percent_finished", state.percent or 0)
-    doc_settings:saveSetting("annotations", state.annotations or {})
-    doc_settings:saveSetting("peer_sync_updated_at", state.updated_at)
-    doc_settings:flush()
-    return state
+    return (position.kind == "xpointer" or position.kind == "epubcfi")
+        and type(position.value) == "string" and position.value ~= ""
 end
 
-function PeerSync:applyState(state)
+function PeerSync:applyState(state, entry)
     if type(state) ~= "table" or type(state.id) ~= "string" or not state.id:match("^[%x]+$") then
         return nil, "The received book identifier is invalid."
     end
-    if state.position and (type(state.position) ~= "table" or type(state.position.kind) ~= "string") then
+    if state.position ~= nil and not validPosition(state.position) then
         return nil, "The received reading position is invalid."
     end
-    if state.annotations ~= nil and type(state.annotations) ~= "table" then
-        return nil, "The received annotations are invalid."
+    if state.annotations ~= nil then
+        if type(state.annotations) ~= "table" then return nil, "Invalid annotations." end
+        for _, annotation in ipairs(state.annotations) do
+            if type(annotation) ~= "table" or type(annotation.datetime) ~= "string" or annotation.page == nil then
+                return nil, "Invalid annotation."
+            end
+        end
     end
 
-    local entry = self:findLocalBook(state.id)
+    local id = state.id:lower()
+    state.id = id
+    entry = entry or self:findLocalBook(id)
     if not entry then
-        self.settings.pending_states[state.id] = mergeStates(self.settings.pending_states[state.id], state)
-        self:saveSettings()
-        return true
+        local pending = self.settings.pending_states[id]
+        local merged = mergeStates(pending, state)
+        if (merged.position or #merged.annotations > 0) and stableValue(pending) ~= stableValue(merged) then
+            self.settings.pending_states[id] = merged
+            self:saveSettings()
+        end
+        return merged
     end
 
-    local local_state = Catalog.getState(self, entry.path, state.id)
-    local merged = mergeStates(local_state, state)
-    local state_time = tonumber(state.updated_at) or 0
-    local local_time = tonumber(local_state.updated_at) or 0
-    local remote_is_newer = state_time > local_time
-        or (state_time == local_time and state.position ~= nil and local_state.position == nil)
-    local active = self.ui and self.ui.document and self.ui.document.file == entry.path
+    local active = self.reader_ready and self.ui.document and self.ui.document.file == entry.path
+    if active then
+        self:trackProgressChange()
+    end
+    local local_state = Catalog.getState(self, entry.path, id)
+    local pending = self.settings.pending_states[id]
+    local merged = mergeStates(pending and mergeStates(local_state, pending) or local_state, state)
+    local position_changed = merged.position and stableValue(merged.position) ~= stableValue(local_state.position)
+    local timestamp_changed = merged.updated_at ~= local_state.updated_at
+    local annotations_changed = stableValue(merged.annotations) ~= stableValue(local_state.annotations)
+    if not (position_changed or timestamp_changed or annotations_changed) then
+        if pending then
+            self.settings.pending_states[id] = nil
+            self:saveSettings()
+        end
+        return merged
+    end
+
     local doc_settings = active and self.ui.doc_settings or DocSettings:open(entry.path)
+    if active and position_changed then
+        local position = merged.position
+        local event
+        if position.kind == "page" and self.ui.paging then
+            local page = tonumber(position.value)
+            if page <= self.ui.document:getPageCount() then
+                event = Event:new("GotoPage", page)
+            end
+        elseif position.kind == "xpointer" and self.ui.rolling
+            and self.ui.document:isXPointerInDocument(position.value) then
+            event = Event:new("GotoXPointer", position.value)
+        end
+        if not event then
+            return nil, "The peer's reading location is unavailable in this copy of the book."
+        end
+        self.applying_remote = true
+        local ok, err = pcall(self.ui.handleEvent, self.ui, event)
+        self.applying_remote = nil
+        if not ok then return nil, err end
+        local current = Catalog.getLivePosition(self.ui)
+        self.last_position_signature = stableValue(current)
+    end
 
     if merged.position then
         if merged.position.kind == "page" then
-            doc_settings:saveSetting("last_page", tonumber(merged.position.value) or merged.position.value)
+            doc_settings:saveSetting("last_page", tonumber(merged.position.value))
         elseif merged.position.kind == "xpointer" then
-            doc_settings:saveSetting("last_xpointer", tostring(merged.position.value or ""))
+            doc_settings:saveSetting("last_xpointer", merged.position.value)
         elseif merged.position.kind == "epubcfi" then
-            doc_settings:saveSetting("last_epubcfi", tostring(merged.position.value or ""))
+            doc_settings:saveSetting("last_epubcfi", merged.position.value)
+        end
+        doc_settings:saveSetting("percent_finished", merged.percent or 0)
+        doc_settings:saveSetting("peer_sync_position_at", merged.updated_at)
+        if active then
+            self.live_position, self.live_updated_at, self.live_percent = merged.position, merged.updated_at, merged.percent
         end
     end
-    doc_settings:saveSetting("percent_finished", tonumber(merged.percent) or 0)
-    doc_settings:saveSetting("annotations", merged.annotations or {})
-    doc_settings:saveSetting("peer_sync_updated_at", merged.updated_at or os.time())
-
-    if active then
-        self.applying_remote = true
-        self.live_updated_at = tonumber(merged.updated_at) or self.live_updated_at
-        if self.ui.annotation then
-            self.ui.annotation.annotations = copyTable(merged.annotations or {})
+    if annotations_changed then
+        local annotations = copyTable(merged.annotations)
+        if active and self.ui.annotation then
+            self.ui.annotation.annotations = annotations
             self.ui.annotation:updateAnnotations(true, true)
+            UIManager:setDirty(self.ui.dialog, "partial")
         end
-        if remote_is_newer and merged.position then
-            if merged.position.kind == "page" then
-                self.ui:handleEvent(Event:new("GotoPage", tonumber(merged.position.value)))
-            elseif merged.position.kind == "xpointer" then
-                self.ui:handleEvent(Event:new("GotoXPointer", tostring(merged.position.value)))
-            end
-        end
-        UIManager:nextTick(function()
-            if self.ui and self.ui.document and self.ui.document.file == entry.path then
-                self.ui:saveSettings()
-                local current_state = Catalog.getState(self, entry.path, state.id)
-                self.last_position_signature = stableValue(current_state.position)
-                self.last_annotations_signature = stableValue(current_state.annotations)
-            end
-            self.applying_remote = false
-        end)
-    else
-        doc_settings:flush()
+        doc_settings:saveSetting("annotations", annotations)
+    end
+    if not doc_settings:flush(nil, true) then
+        return nil, "Could not save book progress."
     end
 
-    self.settings.pending_states[state.id] = nil
-    self:saveSettings()
-    return true
-end
-
-function PeerSync:receiveState(state)
-    return self:applyState(state)
-end
-
-function PeerSync:request(peer, method, path, body, sink, timeout)
-    if not peer or not peer.host or not peer.port then
-        return nil, "Peer address is incomplete."
+    if pending then
+        self.settings.pending_states[id] = nil
+        self:saveSettings()
     end
-    if not self.settings.shared_key or self.settings.shared_key == "" then
+    return merged
+end
+
+function PeerSync:finishJob(job)
+    UIManager:unschedule(job.step)
+    if job.progress and UIManager:isWidgetShown(job.progress) then
+        UIManager:close(job.progress)
+    end
+    if job.socket then job.socket:close() end
+    if job.file then job.file:close() end
+    if job.temp_path then os.remove(job.temp_path) end
+    self.jobs[job] = nil
+end
+
+function PeerSync:startJob(action)
+    local job = {}
+    local worker = coroutine.create(action)
+    job.step = function()
+        local ok, err = coroutine.resume(worker, job)
+        if not ok or coroutine.status(worker) == "dead" then
+            self:finishJob(job)
+            if self.current_sync == job then
+                self.current_sync = nil
+                if job.manual_requested then self:syncCurrentBook(true) end
+            end
+            if not ok then
+                logger.warn("Peer Sync:", err)
+                if not job.silent then self:notify("Peer Sync failed: " .. tostring(err)) end
+            end
+        else
+            UIManager:scheduleIn(0.025, job.step)
+        end
+    end
+    self.jobs[job] = true
+    UIManager:nextTick(job.step)
+    return job
+end
+
+function PeerSync:requestJson(job, peer, method, path, body, timeout, sink)
+    if self.settings.shared_key == "" then
         return nil, "Set the same shared key on each device first."
     end
-
-    local response = {}
-    local request_sink = sink or ltn12.sink.table(response)
-    local headers = {
-        ["X-Peer-Sync-Key"] = self.settings.shared_key,
-        ["Connection"] = "close",
-    }
-    local request_options = {
-        url = "http://" .. peer.host .. ":" .. tostring(peer.port) .. path,
-        method = method,
-        headers = headers,
-        sink = request_sink,
-    }
-    if body then
-        headers["Content-Type"] = "application/json"
-        headers["content-length"] = tostring(#body)
-        request_options.source = ltn12.source.string(body)
+    if not peer or type(peer.host) ~= "string" or not tonumber(peer.port) then
+        return nil, "Peer address is incomplete."
     end
-
-    local old_timeout = http.TIMEOUT
-    local old_proxy = http.PROXY
-    http.TIMEOUT = timeout or 10
-    http.PROXY = nil
-    local called, result, code, response_headers, status = pcall(http.request, request_options)
-    http.TIMEOUT = old_timeout
-    http.PROXY = old_proxy
-
-    if not called then
-        return nil, tostring(result)
+    local encoded = body and rapidjson.encode(body)
+    local response, err = Client.request(job, peer, method, path, self.settings.shared_key, encoded, sink, timeout)
+    if job.socket then
+        job.socket:close()
+        job.socket = nil
     end
-    if not result or tonumber(code) ~= 200 then
-        local detail = table.concat(response, "")
-        local decoded = detail ~= "" and pcall(rapidjson.decode, detail)
-        if decoded then
-            local ok, value = pcall(rapidjson.decode, detail)
-            if ok and value and value.error then
-                detail = value.error
-            end
-        end
-        return nil, detail ~= "" and detail or tostring(status or code or "Peer request failed.")
-    end
-    return {
-        headers = response_headers,
-        body = table.concat(response, ""),
-        status = status,
-    }
-end
-
-function PeerSync:requestJson(peer, method, path, body)
-    local encoded = body and rapidjson.encode(body) or nil
-    local response, err = self:request(peer, method, path, encoded, nil, 10)
-    if not response then
-        return nil, err
-    end
+    if not response then return nil, err end
+    if sink and response.code == 200 then return response end
     local ok, decoded = pcall(rapidjson.decode, response.body)
-    if not ok then
+    if response.code ~= 200 then
+        return nil, ok and type(decoded) == "table" and decoded.error or response.status, response.code
+    end
+    if not ok or type(decoded) ~= "table" then
         return nil, "The peer returned invalid JSON."
     end
     return decoded
 end
 
-function PeerSync:pushState(peer, state)
-    local response, err = self:requestJson(peer, "POST", "/v1/state", state)
-    if not response then
-        return nil, err
+function PeerSync:syncBook(job, peer, entry, timeout)
+    local state = self:getLocalState(entry.id, entry)
+    local remote, err, code = self:requestJson(job, peer, "POST", "/v1/exchange", state, timeout)
+    if code == 404 then
+        -- Allow peers still running the previous version to exchange state.
+        remote, err, code = self:requestJson(job, peer, "GET", "/v1/state/" .. entry.id, nil, timeout)
+        if not remote and code ~= 404 then return nil, err end
+        local merged = mergeStates(self:getLocalState(entry.id, entry), remote or { id = entry.id })
+        local pushed
+        pushed, err = self:requestJson(job, peer, "POST", "/v1/state", merged, timeout)
+        if not pushed then return nil, err end
+        remote = merged
     end
-    return true
+    if not remote then return nil, err end
+    if remote.id ~= entry.id then return nil, "The peer returned a different book." end
+    return self:applyState(remote, entry)
 end
 
-function PeerSync:syncBook(peer, id, local_entry, capture_local)
-    local local_state
-    if self:currentBookId() == id and capture_local ~= false then
-        local_state = self:captureCurrentState()
-    elseif local_entry then
-        local_state = Catalog.getState(self, local_entry.path, id)
-    else
-        local_state = self.settings.pending_states[id]
-    end
-    local_state = local_state or { id = id, updated_at = 0, annotations = {} }
-
-    local remote_state, remote_err = self:requestJson(peer, "GET", "/v1/state/" .. id)
-    if not remote_state then
-        remote_state = { id = id, updated_at = 0, annotations = {} }
-        if remote_err and not remote_err:find("404", 1, true) and not remote_err:find("Book not found", 1, true) then
-            logger.warn("Peer Sync: state pull failed:", remote_err)
-        end
-    end
-
-    if (tonumber(local_state.updated_at) or 0) == 0
-        and (tonumber(remote_state.updated_at) or 0) == 0
-        and local_state.position then
-        -- On the first pairing there is no shared clock yet; the device where
-        -- the user started sync supplies the initial position.
-        local_state.updated_at = os.time()
-    end
-
-    local merged = mergeStates(local_state, remote_state)
-    local applied, apply_err = self:applyState(merged)
-    if not applied then
-        return nil, apply_err
-    end
-
-    local pushed, push_err = self:pushState(peer, merged)
-    if not pushed then
-        return nil, push_err
-    end
-    return true
-end
-
-function PeerSync:syncCurrentBook(show_message, capture_local)
-    local id = self:currentBookId()
-    if not id then
-        if show_message ~= false then
-            self:notify("Open a book before syncing its progress.")
+function PeerSync:syncCurrentBook(show_message)
+    if self.current_sync then
+        if show_message and self.current_sync.silent then
+            self.current_sync.manual_requested = true
         end
         return
     end
-
-    if capture_local ~= false then
-        self:captureCurrentState()
+    local entry = self:currentBook()
+    if not entry then
+        if show_message then self:notify("Open a supported book before syncing its progress.") end
+        return
     end
-    local peers = self.settings.peers or {}
+    local peers = self.settings.peers
     if #peers == 0 then
-        if show_message ~= false then
-            self:notify("Add or discover a peer device first.")
-        end
+        if show_message then self:notify("Add or discover a peer device first.") end
         return
     end
 
-    local succeeded, failures = 0, {}
-    for _, peer in ipairs(peers) do
-        local ok, err = self:syncBook(peer, id, {
-            id = id,
-            path = self.ui.document.file,
-        }, capture_local)
-        if ok then
-            succeeded = succeeded + 1
-        else
-            table.insert(failures, tostring(peer.name or peer.host) .. ": " .. tostring(err))
+    self:trackProgressChange()
+    local timeout = show_message and MANUAL_SYNC_TIMEOUT or AUTO_SYNC_TIMEOUT
+    self.current_sync = self:startJob(function(job)
+        local succeeded, first_error = 0, nil
+        for _, peer in ipairs(peers) do
+            local state, err = self:syncBook(job, peer, entry, timeout)
+            if state then
+                succeeded = succeeded + 1
+            elseif not first_error then
+                first_error = tostring(peer.name or peer.host) .. ": " .. tostring(err)
+            end
         end
-    end
-
-    if show_message ~= false then
-        if succeeded > 0 then
-            self:notify("Reading state synchronized with " .. succeeded .. " peer(s).")
-        elseif #failures > 0 then
-            self:notify("Sync failed: " .. failures[1])
+        if show_message then
+            if succeeded > 0 then
+                self:notify("Reading state synchronized with " .. succeeded .. " peer(s).")
+            else
+                self:notify("Sync failed: " .. first_error)
+            end
         end
-    end
+    end)
+    self.current_sync.silent = not show_message
 end
 
 function PeerSync:addPeer(peer)
@@ -513,7 +517,8 @@ function PeerSync:addPeer(peer)
     end
     self.settings.peers = self.settings.peers or {}
     for index, existing in ipairs(self.settings.peers) do
-        if existing.host == peer.host and tonumber(existing.port) == tonumber(peer.port) then
+        if (peer.id and existing.id == peer.id)
+            or (existing.host == peer.host and tonumber(existing.port) == tonumber(peer.port)) then
             self.settings.peers[index] = peer
             self:saveSettings()
             return
@@ -534,132 +539,212 @@ function PeerSync:removePeer(peer)
     self:saveSettings()
 end
 
-function PeerSync:showPeerBooks(peer)
+function PeerSync:showPeerBooks(peer, peer_menu)
     self:notify("Reading the peer library…")
-    local catalog, err = self:requestJson(peer, "GET", "/v1/catalog")
-    if not catalog then
-        self:notify("Could not reach " .. tostring(peer.name or peer.host) .. ": " .. tostring(err))
+    self:startJob(function(job)
+        local catalog, err = self:requestJson(job, peer, "GET", "/v1/catalog", nil, CATALOG_TIMEOUT)
+        if not catalog then
+            self:notify("Could not reach " .. tostring(peer.name or peer.host) .. ": " .. tostring(err))
+            return
+        end
+        if type(catalog.books) ~= "table" or #catalog.books == 0 then
+            self:notify("No supported books were found on " .. tostring(peer.name or peer.host) .. ".")
+            return
+        end
+
+        local menu
+        local function closeMenus()
+            if UIManager:isWidgetShown(menu) then UIManager:close(menu) end
+            if peer_menu and UIManager:isWidgetShown(peer_menu) then UIManager:close(peer_menu) end
+        end
+        local _, owned = Catalog.scan(self)
+        local missing, available = {}, {}
+        for _, book in ipairs(catalog.books) do
+            local selected_book = book
+            local id = type(book) == "table" and book.id
+            if type(id) == "string" and id:match("^[%x]+$") then
+                local entry = owned[id]
+                local items = entry and available or missing
+                local percent = math.max(0, math.min(100, math.floor((tonumber(book.percent) or 0) * 100 + 0.5)))
+                local action = entry and "Sync progress / notes" or "Download to this device"
+                items[#items + 1] = {
+                    text = tostring(book.title or book.name or "Untitled")
+                        .. " · " .. percent .. "% · " .. formatSize(book.size) .. " · " .. action,
+                    callback = function()
+                        if entry then
+                            self:startJob(function(sync_job)
+                                local state, sync_err = self:syncBook(sync_job, peer, entry, MANUAL_SYNC_TIMEOUT)
+                                if state then
+                                    self:showBookLocation(entry.path, "Book state synchronized.", closeMenus)
+                                else
+                                    self:notify("Sync failed: " .. tostring(sync_err))
+                                end
+                            end)
+                        else
+                            self:downloadBook(peer, selected_book, closeMenus)
+                        end
+                    end,
+                }
+            end
+        end
+        for _, item in ipairs(available) do missing[#missing + 1] = item end
+        menu = Menu:new{
+            title = tostring(peer.name or peer.host) .. " — shared books",
+            item_table = missing,
+            is_borderless = true,
+        }
+        UIManager:show(menu)
+    end)
+end
+
+function PeerSync:showLocalFolder(directory, focused_book)
+    if lfs.attributes(directory, "mode") ~= "directory" then
+        self:notify("Could not open the folder: " .. directory)
         return
     end
-    if type(catalog.books) ~= "table" or #catalog.books == 0 then
-        self:notify("No supported books were found on " .. tostring(peer.name or peer.host) .. ".")
-        return
+    local ui = self.ui
+    if ui.file_chooser then
+        ui.file_chooser:changeToPath(directory, focused_book)
+    else
+        ui:handleEvent(Event:new("CloseReaderMenu"))
+        if not focused_book then ui:setLastDirForFileBrowser(directory) end
+        ui:onClose(false)
+        ui:showFileManager(focused_book)
     end
+end
 
-    local items = {}
-    for _, book in ipairs(catalog.books) do
-        local selected_book = book
-        local local_entry = self:findLocalBook(selected_book.id)
-        local selected_entry = local_entry
-        local percent = math.max(0, math.min(100, math.floor((tonumber(selected_book.percent) or 0) * 100 + 0.5)))
-        local local_label = selected_entry and "Sync progress / notes" or "Download to this device"
-        table.insert(items, {
-            text = tostring(selected_book.title or selected_book.name or "Untitled")
-                .. " · " .. percent .. "% · " .. formatSize(selected_book.size)
-                .. " · " .. local_label,
-            callback = function()
-                if selected_entry then
-                    local ok, sync_err = self:syncBook(peer, selected_book.id, selected_entry)
-                    self:notify(ok and "Book state synchronized." or ("Sync failed: " .. tostring(sync_err)))
-                else
-                    self:downloadBook(peer, selected_book)
-                end
-            end,
-        })
+function PeerSync:showBookLocation(path, message, close_menus)
+    local dialog
+    local function closeForAction()
+        UIManager:close(dialog)
+        if self.closed then return false end
+        if close_menus then close_menus() end
+        return true
     end
+    dialog = ConfirmBox:new{
+        text = message .. "\n\n" .. path,
+        icon = "notice-info",
+        cancel_text = "Close",
+        ok_text = "Open book",
+        dismissable = false,
+        flush_events_on_show = true,
+        keep_dialog_open = true,
+        ok_callback = function()
+            if closeForAction() then
+                require("apps/filemanager/filemanagerutil").openFile(self.ui, path, nil, true)
+            end
+        end,
+        other_buttons = {{
+            {
+                text = "Show in folder",
+                callback = function()
+                    if closeForAction() then self:showLocalFolder(parentPath(path), path) end
+                end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+end
 
-    UIManager:show(Menu:new{
-        title = tostring(peer.name or peer.host) .. " — shared books",
-        item_table = items,
-        is_borderless = true,
+function PeerSync:showDownloadError(message)
+    UIManager:show(InfoMessage:new{
+        text = message,
+        honor_silent_mode = false,
+        flush_events_on_show = true,
     })
 end
-function PeerSync:downloadBook(peer, book)
+
+function PeerSync:downloadBook(peer, book, close_menus)
     local directory = self.settings.download_dir
     if not directory or directory == "" then
         self:notify("Choose a download folder in Peer Sync settings first.")
         return
     end
-    ensureDirectory(directory)
-
-    local name = safeFilename(book.name, book.id)
-    local target = util.joinPath and util.joinPath(directory, name) or (directory .. "/" .. name)
-    local base, ext = name:match("^(.*)(%.[^%.]+)$")
-    if not base then
-        base, ext = name, ""
-    end
-    local index = 1
-    while fileExists(target) do
-        target = (util.joinPath and util.joinPath(directory, base .. " (" .. index .. ")" .. ext))
-            or (directory .. "/" .. base .. " (" .. index .. ")" .. ext)
-        index = index + 1
+    for active in pairs(self.jobs) do
+        if active.book_id == book.id then return end
     end
 
-    local temp_path = target .. ".peer-sync-part"
-    local file, open_err = io.open(temp_path, "wb")
-    if not file then
-        self:notify("Could not create the download file: " .. tostring(open_err))
-        return
-    end
-
-    self:notify("Downloading " .. tostring(book.title or name) .. "…")
-    local sink = function(chunk, sink_err)
-        if chunk then
-            local ok, write_err = file:write(chunk)
-            if not ok then
-                return nil, write_err
-            end
-        elseif sink_err then
-            return nil, sink_err
-        end
-        return 1
-    end
-    local response, err = self:request(peer, "GET", "/v1/book/" .. book.id, nil, sink, 120)
-    file:close()
-
-    if not response then
-        os.remove(temp_path)
-        self:notify("Download failed: " .. tostring(err))
-        return
-    end
-
-    local ok, digest = pcall(util.partialMD5, temp_path)
-    if not ok or type(digest) ~= "string" or digest:lower() ~= tostring(book.id):lower() then
-        os.remove(temp_path)
-        self:notify("The downloaded file did not match the advertised book.")
-        return
-    end
-
-    local moved, move_err = os.rename(temp_path, target)
-    if not moved then
-        os.remove(temp_path)
-        self:notify("Could not place the downloaded book: " .. tostring(move_err))
-        return
-    end
-
-    local remote_state = self:requestJson(peer, "GET", "/v1/state/" .. book.id)
-    if remote_state then
-        local pending = self.settings.pending_states[book.id]
-        local merged = mergeStates(pending, remote_state)
-        local applied, apply_err = self:applyState(merged)
-        if not applied then
-            self:notify("Book downloaded, but metadata could not be applied: " .. tostring(apply_err))
+    local job = self:startJob(function(job)
+        local existing = self:findLocalBook(book.id)
+        if existing then
+            self:showBookLocation(existing.path, "This book is already on this device.", close_menus)
             return
         end
-        self:pushState(peer, merged)
-    end
+        ensureDirectory(directory)
+        local temp_path = directory .. "/.peer-sync-" .. book.id .. ".part"
+        local file, open_err = io.open(temp_path, "wb")
+        if not file then
+            self:showDownloadError("Could not create the download: " .. tostring(open_err))
+            return
+        end
+        job.temp_path, job.file = temp_path, file
 
-    self:notify("Downloaded " .. tostring(book.title or name) .. " to " .. target)
+        local response, err = self:requestJson(job, peer, "GET", "/v1/book/" .. book.id, nil, 30, function(chunk)
+            return file:write(chunk)
+        end)
+        local closed, close_err = file:close()
+        job.file = nil
+        if not response or not closed then
+            self:showDownloadError("Download failed: " .. tostring(err or close_err))
+            return
+        end
+
+        local size = lfs.attributes(temp_path, "size")
+        local digest = util.partialMD5(temp_path)
+        if size ~= response.size or (tonumber(book.size) and size ~= tonumber(book.size))
+            or not digest or digest:lower() ~= book.id then
+            self:showDownloadError("The downloaded file did not match the advertised book.")
+            return
+        end
+        existing = self:findLocalBook(book.id)
+        if existing then
+            self:showBookLocation(existing.path, "This book is already on this device.", close_menus)
+            return
+        end
+        local target = downloadPath(directory, book)
+        local moved, move_err = os.rename(temp_path, target)
+        if not moved then
+            self:showDownloadError("Could not save the downloaded book: " .. tostring(move_err))
+            return
+        end
+        job.temp_path = nil
+        local entry = Catalog.identify(self, target)
+        if not entry or entry.id ~= book.id then
+            self:showDownloadError("Could not reopen the saved book at " .. target)
+            return
+        end
+        self.book_index[entry.id] = entry
+        self.settings.last_downloaded_file = target
+        self:saveSettings()
+        local file_chooser = self.ui.file_chooser
+        if file_chooser and file_chooser.path == directory then
+            file_chooser:changeToPath(directory, target)
+        end
+
+        local state, sync_err = self:syncBook(job, peer, entry, BOOK_STATE_TIMEOUT)
+        if not state then
+            self:showBookLocation(target, "Book downloaded. Progress sync failed: " .. tostring(sync_err), close_menus)
+            return
+        end
+        self:showBookLocation(target, "Book downloaded.", close_menus)
+    end)
+    job.book_id = book.id
+    job.progress = InfoMessage:new{
+        text = "Downloading " .. tostring(book.title or book.name or book.id) .. "…",
+        honor_silent_mode = false,
+    }
+    UIManager:show(job.progress)
 end
 
 function PeerSync:showPeersMenu()
+    local menu
     local items = {}
     for _, peer in ipairs(self.settings.peers or {}) do
         local selected_peer = peer
         table.insert(items, {
             text = tostring(selected_peer.name or "KOReader peer") .. " (" .. selected_peer.host .. ":" .. tostring(selected_peer.port) .. ")",
             callback = function()
-                self:showPeerBooks(selected_peer)
+                self:showPeerBooks(selected_peer, menu)
             end,
             hold_callback = function()
                 self:removePeer(selected_peer)
@@ -686,11 +771,12 @@ function PeerSync:showPeersMenu()
         end,
     })
 
-    UIManager:show(Menu:new{
+    menu = Menu:new{
         title = "Peer Sync",
         item_table = items,
         is_borderless = true,
-    })
+    }
+    UIManager:show(menu)
 end
 function PeerSync:findPeers()
     self:startServer()
@@ -700,7 +786,8 @@ function PeerSync:findPeers()
         return
     end
     self:notify("Searching this Wi-Fi network for KOReader peers…")
-    UIManager:scheduleIn(4.5, function()
+    if self.discovery_task then UIManager:unschedule(self.discovery_task) end
+    self.discovery_task = function()
         local items = {}
         for _, peer in pairs(self.server.discovered or {}) do
             local selected_peer = peer
@@ -721,7 +808,8 @@ function PeerSync:findPeers()
             item_table = items,
             is_borderless = true,
         })
-    end)
+    end
+    UIManager:scheduleIn(4.5, self.discovery_task)
 end
 function PeerSync:promptAddPeer()
     local dialog
@@ -787,6 +875,9 @@ function PeerSync:promptSetting(title, key, hint, validator)
                     self:saveSettings()
                     if key == "download_dir" then
                         ensureDirectory(value)
+                    end
+                    if key == "library_root" or key == "download_dir" then
+                        self.book_index, self.book_hashes = {}, {}
                     end
                     UIManager:close(dialog)
                     self:notify("Peer Sync setting saved.")
@@ -854,6 +945,7 @@ function PeerSync:showSettingsMenu()
             end,
             callback = function(menu)
                 self.settings.auto_sync = not self.settings.auto_sync
+                self:scheduleAutoSync(1)
                 self:saveSettings()
                 menu:updateItems()
             end,
@@ -875,6 +967,17 @@ function PeerSync:addToMainMenu(menu_items)
                 text = "Browse peer libraries",
                 callback = function()
                     self:showPeersMenu()
+                end,
+            },
+            {
+                text = "Open download folder",
+                callback = function()
+                    local directory = self.settings.download_dir
+                    local recent = self.settings.last_downloaded_file
+                    if recent and (parentPath(recent) ~= directory or lfs.attributes(recent, "mode") ~= "file") then
+                        recent = nil
+                    end
+                    self:showLocalFolder(directory, recent)
                 end,
             },
             {
@@ -910,105 +1013,85 @@ function PeerSync:notify(message)
 end
 
 function PeerSync:onReaderReady()
-    self.reader_ready = true
-    local id = self:currentBookId()
-    if id then
-        self.live_updated_at = tonumber(self.ui.doc_settings:readSetting("peer_sync_updated_at")) or 0
-        local initial_state = Catalog.getState(self, self.ui.document.file, id)
-        self.last_position_signature = stableValue(initial_state.position)
-        self.last_annotations_signature = stableValue(initial_state.annotations)
-    end
-    if self.settings.auto_sync then
-        UIManager:scheduleIn(2, function()
-            self:syncCurrentBook(false, false)
-        end)
-    end
+    self.ui:registerPostReaderReadyCallback(function()
+        self.reader_ready = true
+        local position = Catalog.getLivePosition(self.ui)
+        self.last_position_signature = stableValue(position)
+        local entry = self:currentBook()
+        local pending = entry and self.settings.pending_states[entry.id]
+        if pending then self:applyState(pending, entry) end
+        self:scheduleAutoSync(2)
+    end)
 end
 
-function PeerSync:scheduleAutoSync()
-    if not self.settings.auto_sync or not (self.ui and self.ui.document) then
-        return
-    end
+function PeerSync:scheduleAutoSync(delay)
     UIManager:unschedule(self.auto_sync_task)
-    UIManager:scheduleIn(10, self.auto_sync_task)
+    if self.settings.auto_sync and self.reader_ready and not self.closed then
+        UIManager:scheduleIn(delay, self.auto_sync_task)
+    end
 end
 
 function PeerSync:trackProgressChange()
-    if not self.reader_ready or self.applying_remote or not (self.ui and self.ui.document) then
-        return
-    end
-    local position, kind
-    if self.ui.document.info and self.ui.document.info.has_pages and self.ui.paging then
-        position, kind = self.ui.paging:getLastProgress(), "page"
-    elseif self.ui.rolling then
-        position, kind = self.ui.rolling:getLastProgress(), "xpointer"
-    end
-    local signature = stableValue({ kind = kind, value = position })
+    if not self.reader_ready or self.applying_remote or not self.ui.document then return end
+    local position, percent = Catalog.getLivePosition(self.ui)
+    if not position then return end
+    local signature = stableValue(position)
     if signature ~= self.last_position_signature then
-        self.live_updated_at = os.time()
         self.last_position_signature = signature
-        self:scheduleAutoSync()
-    end
-end
-
-function PeerSync:trackAnnotationChange()
-    if not self.reader_ready or self.applying_remote or not (self.ui and self.ui.document) then
-        return
-    end
-    local annotations = self.ui.annotation and self.ui.annotation.annotations or {}
-    local signature = stableValue(annotations)
-    if signature ~= self.last_annotations_signature then
-        self.live_updated_at = os.time()
-        self.last_annotations_signature = signature
-        self:scheduleAutoSync()
+        self.live_updated_at = math.max(socket.gettime(), (self.live_updated_at
+            or tonumber(self.ui.doc_settings:readSetting("peer_sync_position_at")) or 0) + 0.001)
+        self.live_position, self.live_percent = position, percent
+        self.ui.doc_settings:saveSetting("peer_sync_position_at", self.live_updated_at)
     end
 end
 
 function PeerSync:onPageUpdate()
-    self:trackProgressChange()
+    -- Rolling readers emit PageUpdate/PosUpdate before assigning the new xpointer.
+    if self.reader_ready and not self.applying_remote then
+        UIManager:unschedule(self.progress_task)
+        UIManager:nextTick(self.progress_task)
+    end
 end
 
-function PeerSync:onPosUpdate()
-    self:trackProgressChange()
-end
-
-function PeerSync:onAnnotationsModified()
-    self:trackAnnotationChange()
-end
+PeerSync.onPosUpdate = PeerSync.onPageUpdate
 
 function PeerSync:onSaveSettings()
-    self:captureCurrentState()
+    if self.closed then return end
+    self:trackProgressChange()
     self:saveSettings()
 end
 
 function PeerSync:onSuspend()
-    self:captureCurrentState()
-    self:saveSettings()
-    if self.server then
-        self.server:stop()
-    end
+    self:onSaveSettings()
+    UIManager:unschedule(self.auto_sync_task)
+    self.server:stop()
 end
 
 function PeerSync:onResume()
     self:startServer()
+    self:scheduleAutoSync(1)
 end
 
 function PeerSync:onNetworkConnected()
     self:startServer()
+    self:scheduleAutoSync(1)
 end
 
-function PeerSync:onNetworkDisconnected()
-    if self.server then
-        self.server:stop()
-    end
-end
-
-function PeerSync:onClose()
+function PeerSync:shutdown()
+    if self.closed then return end
+    self:onSaveSettings()
+    self.closed = true
+    self.reader_ready = false
     UIManager:unschedule(self.auto_sync_task)
-    if self.server then
-        self.server:stop()
-    end
-    self:saveSettings()
+    UIManager:unschedule(self.progress_task)
+    if self.discovery_task then UIManager:unschedule(self.discovery_task) end
+    for job in pairs(self.jobs) do self:finishJob(job) end
+    self.current_sync = nil
+    self.server:stop()
+    if active_instance == self then active_instance = nil end
 end
+
+PeerSync.onCloseDocument = PeerSync.shutdown
+PeerSync.onCloseWidget = PeerSync.shutdown
 
 return PeerSync

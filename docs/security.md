@@ -14,7 +14,7 @@ Use Peer Sync only on a Wi-Fi network you trust. The plugin is intended for a pr
 
 - TCP port 52177 serves catalogs, book state and book files.
 - UDP port 52178 is used for discovery.
-- A peer with the shared key can read files in the configured library and download folder. The currently open supported book is also shared individually, even when it is outside those folders.
+- A peer with the shared key can read all supported books in the configured library and download folders, and the currently open book. Nested symbolic links are skipped.
 - Keep those folders limited to books you intend to share.
 
 A network may block device-to-device traffic or broadcast discovery. Manual IP entry can help when broadcast is blocked, but it cannot bypass network client isolation.

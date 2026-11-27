@@ -2,11 +2,11 @@
 
 A KOReader Lua plugin for sharing reading progress, annotations and books directly between KOReader devices on the same Wi-Fi network.
 
-The first target is a jailbroken Kindle running KOReader 2026.07.1 and a desktop KOReader instance. On Windows, KOReader runs through WSL; macOS has a KOReader desktop build, but the current installation guide uses a GitHub Actions artifact rather than a regular release download. The plugin has not yet been validated on the user's devices, so treat this as an experimental first version.
+The first target is a jailbroken Kindle running KOReader 2026.07.1 and a desktop KOReader instance. On Windows, KOReader runs through WSL; macOS has a KOReader desktop build, but the current installation guide uses a GitHub Actions artifact rather than a regular release download. The plugin is experimental.
 
 ## Features
 
-- Synchronize reading position and progress for EPUB, PDF and CBZ files.
+- Synchronize EPUB reading locations and pages in PDF, comics and other supported formats.
 - Merge highlights, notes and bookmarks stored in KOReader's document metadata.
 - Browse supported books shared by another KOReader device.
 - Download a missing book directly from its peer.
@@ -20,7 +20,7 @@ Every device runs its own small listener. There is no central server, account or
 - Development target: KOReader 2026.07.1. Other versions are not verified.
 - The same plugin must be installed on every participating KOReader instance.
 - First target platforms: jailbroken Kindle, macOS desktop, and Windows through WSL.
-- EPUB, PDF and CBZ are included in the shared catalog.
+- The peer catalog lists EPUB, PDF, CBZ, FB2, MOBI and other supported book formats from the shared folders. Books missing from the receiving device appear first.
 
 Other KOReader devices may work, but have not been checked. There is no iOS reading client; an iPhone can provide the Wi-Fi hotspot for a demonstration.
 
@@ -34,9 +34,9 @@ On Kindle, the usual destination is:
 /mnt/us/koreader/plugins/peer_sync.koplugin/
 ~~~
 
-On KOReader desktop, copy it into the installation's **plugins** directory. Do not copy only **main.lua**; the folder also contains the plugin manifest and Lua modules.
+On macOS, copy the complete folder into `~/Library/Application Support/koreader/plugins/peer_sync.koplugin/`. On other KOReader desktop builds, copy it into that instance's `plugins` directory. Do not copy only **main.lua**; the folder also contains the plugin manifest and Lua modules.
 
-For Windows, use KOReader under [WSL](https://github.com/koreader/koreader/wiki/Install-on-Windows-with-WSL). WSL 2 may need LAN networking and firewall configuration before other devices can reach the plugin. For macOS, follow the [KOReader installation guide](https://github.com/koreader/koreader/wiki/Installation-on-MacOS); the current guide retrieves the build from GitHub Actions and requires a GitHub account.
+For Windows, use KOReader under [WSL](https://github.com/koreader/koreader/wiki/Install-on-Windows-with-WSL). WSL 2 may need LAN networking and firewall configuration before other devices can reach the plugin. For macOS, follow the [KOReader installation guide](https://github.com/koreader/koreader/wiki/Installation-on-MacOS); the current guide retrieves the Apple Silicon build from GitHub Actions and requires a GitHub account. A step-by-step guide for the Kindle and Mac hotspot setup is in [docs/setup-mac-kindle.md](docs/setup-mac-kindle.md).
 
 ## Configure
 

@@ -18,26 +18,27 @@ The plugin currently serves these endpoints:
 | GET | /v1/catalog | Supported books in configured folders |
 | GET | /v1/state/<book-id> | Progress and annotations for one book |
 | POST | /v1/state | Merge received progress and annotations |
+| POST | /v1/exchange | Merge received state and return the result in one request |
 | GET | /v1/book/<book-id> | Stream a book file from the peer |
 
-The book ID uses KOReader's partial MD5 file identity. A received book is checked against that ID before it is moved into the download folder. The server streams book data in small chunks.
+The book ID uses KOReader's partial MD5 file identity. A received book is checked against that ID and the advertised size before it is moved into the download folder. The server and client stream book data in chunks.
 
 ## Reading state
 
 A state record contains the position, progress fraction, update timestamp and KOReader annotations. Paged documents use page locations; reflowable documents use KOReader's location pointer.
 
-Reading position uses the most recent update timestamp. Annotations are merged by their creation time and location; a later edited copy replaces an older copy. Other KOReader document settings are not replaced.
+Reading position uses the most recent position change. Opening a book, clicking Sync, saving settings and receiving the same state leave that timestamp intact. Annotations are merged by their creation time and location; a later edited copy replaces an older copy. Other KOReader document settings are not replaced.
 
-For the first sync, when neither device has a sync timestamp, the device where the user starts sync supplies the initial reading position.
+If both copies only have positions saved before this version, the first sync uses the position with the higher progress fraction.
 
 ## File catalog
 
-Each device scans its configured shared library folder and download folder for EPUB, PDF and CBZ files. The currently open book is also shared. The catalog scan is capped at 1,500 books and 12 directory levels.
+The catalog includes all supported books in the configured library and download folders, including nested folders and the current book. Copies of the same book are listed once. The receiver compares book IDs against its own folders and shows missing books first.
 
 KOReader must be open and awake for the device to answer. The listener pauses during suspend and starts again on resume.
 
 ## Implementation notes
 
 - The plugin uses KOReader's Lua plugin API, LuaSocket, RapidJSON and DocSettings.
-- Book transfers, metadata requests and catalog scans run from the KOReader UI thread. Large transfers, a slow peer or a large folder can temporarily pause interaction.
+- The UI scheduler advances nonblocking network requests and incoming connections together. Automatic sync runs every eight seconds while a supported book is open. It uses a two-second request timeout. Manual sync has up to ten seconds and catalog browsing has up to fifteen. Downloads allow up to thirty seconds between chunks.
 - Network traffic is plain HTTP on the local network. See [Security](security.md).

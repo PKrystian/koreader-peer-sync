@@ -1,6 +1,7 @@
 local rapidjson = require("rapidjson")
 local socket = require("socket")
 local UIManager = require("ui/uimanager")
+local logger = require("logger")
 
 local Server = {}
 Server.__index = Server
@@ -12,7 +13,7 @@ local MAX_CLIENTS = 12
 
 local function safeDecode(value)
     local ok, decoded = pcall(rapidjson.decode, value)
-    if ok then
+    if ok and type(decoded) == "table" then
         return decoded
     end
 end
@@ -65,9 +66,15 @@ function Server.new(plugin)
 end
 
 function Server:start()
+    if self.running then
+        return true
+    end
     self:stop()
 
-    local listener = socket.tcp()
+    -- Peer addresses are IPv4 addresses. `socket.tcp()` may resolve `*` to an
+    -- IPv6-only listener on macOS, which makes IPv4 Kindle peers get refused.
+    local listener, socket_err = socket.tcp4()
+    if not listener then return nil, socket_err end
     listener:setoption("reuseaddr", true)
     listener:settimeout(0)
     local bound, bind_err = listener:bind("*", self.plugin.port)
@@ -84,18 +91,17 @@ function Server:start()
     self.listener = listener
 
     local discovery = socket.udp4()
-    discovery:setoption("reuseaddr", true)
-    discovery:settimeout(0)
-    local udp_bound, udp_err = discovery:setsockname("*", DISCOVERY_PORT)
-    if not udp_bound then
-        discovery:close()
-        self.listener:close()
-        self.listener = nil
-        return nil, udp_err
+    if discovery then
+        discovery:setoption("reuseaddr", true)
+        discovery:settimeout(0)
+        if discovery:setsockname("*", DISCOVERY_PORT) then
+            self.discovery_listener = discovery
+        else
+            discovery:close()
+        end
     end
-    self.discovery_listener = discovery
     self.running = true
-    UIManager:scheduleIn(0.2, self.poll_task)
+    UIManager:scheduleIn(0.1, self.poll_task)
     return true
 end
 
@@ -190,7 +196,8 @@ function Server:pollDiscovery()
                 break
             end
             local packet = safeDecode(data)
-            if packet and packet.kind == "announce" and packet.nonce == discovery.nonce then
+            if packet and packet.kind == "announce" and packet.nonce == discovery.nonce
+                and packet.id ~= self.plugin.device_id then
                 local peer = {
                     id = packet.id,
                     name = packet.name or "KOReader peer",
@@ -261,19 +268,17 @@ function Server:handleRequest(client, method, path, headers, body)
         return
     end
 
-    if method == "POST" and path == "/v1/state" then
+    if method == "POST" and (path == "/v1/state" or path == "/v1/exchange") then
         local payload = safeDecode(body)
         if not payload or type(payload.id) ~= "string" then
             self:makeResponse(client, 400, { error = "Invalid state document." })
             return
         end
-        local ok, accepted, err = pcall(self.plugin.receiveState, self.plugin, payload)
-        if not ok then
-            self:makeResponse(client, 500, { error = "Could not apply the received state." })
-        elseif not accepted then
+        local accepted, err = self.plugin:applyState(payload)
+        if not accepted then
             self:makeResponse(client, 400, { error = tostring(err or "State was rejected.") })
         else
-            self:makeResponse(client, 200, { ok = true })
+            self:makeResponse(client, 200, path == "/v1/exchange" and accepted or { ok = true })
         end
         return
     end
@@ -310,6 +315,7 @@ function Server:readClient(client)
         data = data or partial
         if data and #data > 0 then
             client.buffer = client.buffer .. data
+            client.last_activity = socket.gettime()
         elseif err and err ~= "timeout" then
             self:closeClient(client)
             return
@@ -326,8 +332,9 @@ function Server:readClient(client)
                 return
             end
 
-            local content_length = tonumber(headers["content-length"]) or 0
-            if content_length < 0 or content_length > BODY_LIMIT then
+            local content_length = tonumber(headers["content-length"] or "0")
+            if header_end > HEADER_LIMIT or not content_length or content_length ~= math.floor(content_length)
+                or content_length < 0 or content_length > BODY_LIMIT then
                 self:makeResponse(client, 413, { error = "Request body is too large." })
                 return
             end
@@ -335,7 +342,11 @@ function Server:readClient(client)
             local body_start = header_end + 4
             local body = client.buffer:sub(body_start)
             if #body >= content_length then
-                self:handleRequest(client, method, path, headers, body:sub(1, content_length))
+                local ok, err = pcall(self.handleRequest, self, client, method, path, headers, body:sub(1, content_length))
+                if not ok then
+                    logger.warn("Peer Sync: request handler failed:", err)
+                    self:makeResponse(client, 500, { error = "Could not process the request." })
+                end
                 return
             end
         elseif #client.buffer > HEADER_LIMIT then
@@ -362,34 +373,35 @@ function Server:writeClient(client)
         client.response = nil
     end
 
-    if client.file_pending then
-        local sent, err, last = client.socket:send(client.file_pending, client.file_offset, #client.file_pending)
+    if not client.file then
+        self:closeClient(client)
+        return
+    end
+    -- Limit work per poll while sending multiple chunks when the socket is writable.
+    for _ = 1, 8 do
+        if not client.file_pending then
+            client.file_pending = client.file:read(65536)
+            client.file_offset = 1
+            if not client.file_pending then
+                self:closeClient(client)
+                return
+            end
+        end
+        local sent, err, last = client.socket:send(client.file_pending, client.file_offset)
         if sent then
-            client.file_offset = sent + 1
-        elseif last and last >= client.file_offset then
-            client.file_offset = last + 1
-        elseif err ~= "timeout" then
-            self:closeClient(client)
-            return
-        end
-        if client.file_offset > #client.file_pending then
             client.file_pending = nil
-        end
-        return
-    end
-
-    if client.file then
-        local chunk = client.file:read(32768)
-        if not chunk then
+            client.last_activity = socket.gettime()
+        elseif err == "timeout" then
+            if last >= client.file_offset then
+                client.file_offset = last + 1
+                client.last_activity = socket.gettime()
+            end
+            return
+        else
             self:closeClient(client)
             return
         end
-        client.file_pending = chunk
-        client.file_offset = 1
-        return
     end
-
-    self:closeClient(client)
 end
 
 function Server:poll()
@@ -413,6 +425,7 @@ function Server:poll()
                     socket = client_socket,
                     buffer = "",
                     phase = "read",
+                    last_activity = socket.gettime(),
                 })
             end
         end
@@ -420,7 +433,9 @@ function Server:poll()
 
     for _, client in ipairs(self.clients) do
         if not client.closed then
-            if client.phase == "read" then
+            if socket.gettime() - client.last_activity > 30 then
+                self:closeClient(client)
+            elseif client.phase == "read" then
                 self:readClient(client)
             elseif client.phase == "send" then
                 self:writeClient(client)
@@ -436,7 +451,7 @@ function Server:poll()
     end
     self.clients = active
 
-    UIManager:scheduleIn(0.2, self.poll_task)
+    UIManager:scheduleIn(#active > 0 and 0.025 or 0.1, self.poll_task)
 end
 
 return Server

@@ -4,166 +4,126 @@ local lfs = require("libs/libkoreader-lfs")
 local util = require("util")
 
 local Catalog = {}
-
-local SUPPORTED = { epub = true, pdf = true, cbz = true }
-local hash_cache = {}
+local supported = {
+    azw = true, azw3 = true, cb7 = true, cbr = true, cbt = true, cbz = true,
+    chm = true, djv = true, djvu = true, doc = true, docx = true,
+    epub = true, epub3 = true, fb2 = true, ["fb2.zip"] = true, fb3 = true,
+    html = true, htmlz = true, mobi = true, odt = true, pdb = true, pdf = true,
+    prc = true, rtf = true, txt = true, xhtml = true, xps = true,
+}
 
 local function extension(path)
-    local suffix = path:match("%.([^%.\\/]+)$")
-    return suffix and suffix:lower() or nil
+    local name = path:lower():match("([^/]+)$") or path
+    local suffix = name:match("%.([^%.]+)$")
+    if suffix == "zip" then
+        suffix = name:match("%.([^%.]+%.zip)$")
+    end
+    return supported[suffix] and suffix or nil
 end
 
 local function basename(path)
     return path:match("([^/\\]+)$") or path
 end
 
-local function fileIdentity(path, attributes)
-    local cached = hash_cache[path]
+function Catalog.identify(plugin, path, attributes)
+    if not extension(path) then return nil end
+    attributes = attributes or lfs.attributes(path)
+    if not attributes or attributes.mode ~= "file" then return nil end
+
+    local cache = plugin.book_hashes
+    local cached = cache[path]
     if cached and cached.size == attributes.size and cached.mtime == attributes.modification then
-        return cached.id
+        return cached
     end
-
-    local ok, digest = pcall(util.partialMD5, path)
-    if not ok or type(digest) ~= "string" or digest == "" then
-        return nil
-    end
-
-    hash_cache[path] = {
+    local digest = util.partialMD5(path)
+    if not digest then return nil end
+    local entry = {
         id = digest:lower(),
-        size = attributes.size or 0,
-        mtime = attributes.modification or 0,
+        path = path,
+        size = attributes.size,
+        mtime = attributes.modification,
     }
-    return digest:lower()
+    cache[path] = entry
+    return entry
 end
 
-local function getSettings(path)
-    local ok, settings = pcall(DocSettings.open, DocSettings, path)
-    if ok and settings then
-        return settings
-    end
-end
-
-local function copyArray(source)
-    local result = {}
-    if type(source) == "table" then
-        for i, item in ipairs(source) do
-            result[i] = item
+function Catalog.getLivePosition(ui)
+    local reader = ui.document.info.has_pages and ui.paging or ui.rolling
+    if reader then
+        local progress = reader:getLastProgress()
+        if progress then
+            return { kind = reader == ui.paging and "page" or "xpointer", value = progress },
+                reader:getLastPercent()
         end
     end
-    return result
 end
 
 function Catalog.getState(plugin, path, id)
-    local doc_settings = getSettings(path)
-    local data = doc_settings and doc_settings.data or {}
+    local ui = plugin.ui
+    local active = ui and ui.document and ui.document.file == path and ui.doc_settings
+    local settings = active and ui.doc_settings or DocSettings:open(path)
+    local data = settings.data
+    local title = type(data.doc_props) == "table" and data.doc_props.title
     local state = {
         id = id,
         name = basename(path),
-        updated_at = tonumber(data.peer_sync_updated_at) or 0,
+        title = type(title) == "string" and title ~= "" and title or nil,
+        updated_at = tonumber(data.peer_sync_position_at) or 0,
         percent = tonumber(data.percent_finished) or 0,
-        annotations = copyArray(data.annotations),
+        annotations = data.annotations or {},
     }
 
-    if data.last_page ~= nil then
-        state.position = { kind = "page", value = data.last_page }
-    elseif data.last_xpointer ~= nil then
+    if active and ui.rolling and data.last_xpointer then
         state.position = { kind = "xpointer", value = data.last_xpointer }
-    elseif data.last_epubcfi ~= nil then
+    elseif data.last_page then
+        state.position = { kind = "page", value = data.last_page }
+    elseif data.last_xpointer then
+        state.position = { kind = "xpointer", value = data.last_xpointer }
+    elseif data.last_epubcfi then
         state.position = { kind = "epubcfi", value = data.last_epubcfi }
     end
 
-    local ui = plugin and plugin.ui
-    if ui and ui.document and ui.document.file == path then
-        local position, kind
-        if ui.document.info and ui.document.info.has_pages and ui.paging then
-            position = ui.paging:getLastProgress()
-            kind = "page"
-        elseif ui.rolling then
-            position = ui.rolling:getLastProgress()
-            kind = "xpointer"
+    if active then
+        if plugin.live_position then
+            state.position = plugin.live_position
+            state.updated_at = plugin.live_updated_at
+            state.percent = plugin.live_percent or state.percent
         end
-        if position ~= nil and (state.position ~= nil or (tonumber(plugin.live_updated_at) or 0) > 0) then
-            state.position = { kind = kind, value = position }
+        if ui.annotation and ui.annotation.annotations then
+            state.annotations = ui.annotation.annotations
         end
-        if ui.view and ui.view.footer and ui.view.footer.percent_finished ~= nil then
-            state.percent = tonumber(ui.view.footer.percent_finished) or state.percent
-        end
-        if ui.annotation and type(ui.annotation.annotations) == "table" then
-            state.annotations = copyArray(ui.annotation.annotations)
-        end
-        state.updated_at = math.max(state.updated_at, tonumber(plugin.live_updated_at) or 0)
     end
-
     return state
 end
 
-local function makeEntry(plugin, path, attributes)
-    local ext = extension(path)
-    if not ext or not SUPPORTED[ext] then
-        return nil
+local function visitBooks(plugin, visit)
+    local ui = plugin.ui
+    if ui and ui.document and ui.document.file then
+        if visit(ui.document.file, lfs.attributes(ui.document.file)) then return end
     end
 
-    local id = fileIdentity(path, attributes)
-    if not id then
-        return nil
-    end
-
-    local doc_settings = getSettings(path)
-    local summary = doc_settings and doc_settings:readSetting("summary") or {}
-    local state = Catalog.getState(plugin, path, id)
-    local title = type(summary) == "table" and summary.title or nil
-
-    return {
-        id = id,
-        name = basename(path),
-        title = type(title) == "string" and title ~= "" and title or basename(path),
-        format = ext,
-        size = attributes.size or 0,
-        modified = attributes.modification or 0,
-        percent = state.percent,
-        has_annotations = #state.annotations > 0,
-        path = path,
-    }
-end
-
-local function skipDirectory(name)
-    local lower = name:lower()
-    return lower == ".git"
-        or lower == "cache"
-        or lower == "tmp"
-        or lower:match("%.sdr$")
-end
-
-local function scanDirectory(plugin, root, books, seen_paths, visited_dirs, budget, depth)
-    if budget.count >= budget.max_count or depth > budget.max_depth then
-        return
-    end
-
-    local real_root = ffiutil.realpath(root) or root
-    if visited_dirs[real_root] then
-        return
-    end
-    visited_dirs[real_root] = true
-
-    local ok, iterator, directory = pcall(lfs.dir, root)
-    if not ok or not iterator then
-        return
-    end
-
-    for name in iterator, directory do
-        if name ~= "." and name ~= ".." and budget.count < budget.max_count then
-            local path = ffiutil.joinPath(root, name)
-            local attributes = lfs.attributes(path)
-            if attributes and attributes.mode == "directory" then
-                if not skipDirectory(name) then
-                    scanDirectory(plugin, path, books, seen_paths, visited_dirs, budget, depth + 1)
-                end
-            elseif attributes and attributes.mode == "file" and not seen_paths[path] then
-                local entry = makeEntry(plugin, path, attributes)
-                if entry then
-                    books[entry.id] = books[entry.id] or entry
-                    seen_paths[path] = true
-                    budget.count = budget.count + 1
+    local directories = plugin:getSharedRoots()
+    local visited = {}
+    while #directories > 0 do
+        local root = table.remove(directories)
+        local real_root = ffiutil.realpath(root)
+        if real_root and not visited[real_root] then
+            visited[real_root] = true
+            local ok, iterator, directory = pcall(lfs.dir, root)
+            if ok and iterator then
+                for name in iterator, directory do
+                    if name:sub(1, 1) ~= "." then
+                        local path = ffiutil.joinPath(root, name)
+                        local attributes = lfs.symlinkattributes(path)
+                        if attributes and attributes.mode == "directory" and not name:lower():match("%.sdr$") then
+                            directories[#directories + 1] = path
+                        elseif attributes and attributes.mode == "file" and extension(path) then
+                            if visit(path, attributes) then
+                                directory:close()
+                                return
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -171,73 +131,57 @@ local function scanDirectory(plugin, root, books, seen_paths, visited_dirs, budg
 end
 
 function Catalog.scan(plugin)
-    local books, seen_paths, visited_dirs = {}, {}, {}
-    local budget = { count = 0, max_count = 1500, max_depth = 12 }
-
-    for _, root in ipairs(plugin:getSharedRoots()) do
-        if type(root) == "string" and root ~= "" then
-            scanDirectory(plugin, root, books, seen_paths, visited_dirs, budget, 0)
+    local result, index = {}, {}
+    visitBooks(plugin, function(path, attributes)
+        local entry = Catalog.identify(plugin, path, attributes)
+        if entry and not index[entry.id] then
+            index[entry.id] = entry
+            local state = Catalog.getState(plugin, path, entry.id)
+            result[#result + 1] = {
+                id = entry.id,
+                name = state.name,
+                title = state.title or state.name,
+                format = extension(path),
+                size = entry.size,
+                modified = entry.mtime,
+                percent = state.percent,
+                has_annotations = #state.annotations > 0,
+            }
         end
-    end
-
-    local ui = plugin.ui
-    if ui and ui.document and ui.document.file then
-        local path = ui.document.file
-        local attributes = lfs.attributes(path)
-        if attributes and attributes.mode == "file" then
-            local entry = makeEntry(plugin, path, attributes)
-            if entry then
-                books[entry.id] = entry
-            end
-        end
-    end
-
-    local result = {}
-    for _, entry in pairs(books) do
-        table.insert(result, {
-            id = entry.id,
-            name = entry.name,
-            title = entry.title,
-            format = entry.format,
-            size = entry.size,
-            modified = entry.modified,
-            percent = entry.percent,
-            has_annotations = entry.has_annotations,
-        })
-    end
+    end)
+    plugin.book_index = index
     table.sort(result, function(left, right)
         return left.title:lower() < right.title:lower()
     end)
-    return result
+    return result, index
 end
 
 function Catalog.find(plugin, id)
-    if type(id) ~= "string" or not id:match("^[%x]+$") then
-        return nil
-    end
-
-    local seen, books, visited_dirs = {}, {}, {}
-    local budget = { count = 0, max_count = 1500, max_depth = 12 }
-    for _, root in ipairs(plugin:getSharedRoots()) do
-        scanDirectory(plugin, root, books, seen, visited_dirs, budget, 0)
-        for _, entry in pairs(books) do
-            if entry.id == id then
-                return entry
-            end
-        end
-    end
-
     local ui = plugin.ui
-    if ui and ui.document and ui.document.file then
-        local path = ui.document.file
-        local attributes = lfs.attributes(path)
-        if attributes and attributes.mode == "file" then
-            local entry = makeEntry(plugin, path, attributes)
-            if entry and entry.id == id then
-                return entry
+    if ui and ui.document then
+        local open = Catalog.identify(plugin, ui.document.file)
+        if open and open.id == id then return open end
+    end
+
+    local cached = plugin.book_index[id]
+    if cached then
+        local entry = Catalog.identify(plugin, cached.path, lfs.symlinkattributes(cached.path))
+        if entry and entry.id == id then return entry end
+        plugin.book_index[id] = nil
+    end
+
+    local found
+    visitBooks(plugin, function(path, attributes)
+        local entry = Catalog.identify(plugin, path, attributes)
+        if entry then
+            plugin.book_index[entry.id] = entry
+            if entry.id == id then
+                found = entry
+                return true
             end
         end
-    end
+    end)
+    return found
 end
 
 return Catalog
